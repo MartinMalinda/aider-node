@@ -1,0 +1,28 @@
+{
+  "name": "aider-client",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Minimal Node.js wrapper and test suite for Aider CLI",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "vitest run api.test.ts --run"
+  },
+  "dependencies": {
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.0",
+    "@types/node": "^20.12.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "vitest": {
+    "testTimeout": 180000,
+    "threads": false,
+    "globals": true,
+    "include": ["**/*.test.ts"]
+  }
+}
