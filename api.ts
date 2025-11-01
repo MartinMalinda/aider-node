@@ -2,6 +2,12 @@
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
+import {
+  appendJSONInstruction,
+  extractShellCommands,
+  tokenizeCmd,
+  validateCommand,
+} from "./utils";
 
 type ChangeReport = {
   created: string[];
@@ -347,12 +353,13 @@ export class AiderClient {
     opts: {
       files?: string[];
       read?: string[];
-      autoCommits?: boolean; // default true
-      dryRun?: boolean; // default false
+      autoCommits?: boolean;
+      dryRun?: boolean;
       subtreeOnly?: boolean;
       yesAlways?: boolean;
       extraArgs?: string[];
       onProgress?: (p: { chunk: string; total: string }) => void;
+      execShellSuggestions?: { allow: string[]; dryRun?: boolean }; // <— new
     } = {},
   ): Promise<{ output: string; commit?: string; changes: ChangeReport }> {
     const {
@@ -364,6 +371,7 @@ export class AiderClient {
       yesAlways = true,
       extraArgs = [],
       onProgress,
+      execShellSuggestions, // <— new
     } = opts;
 
     const beforeHead = autoCommits && !dryRun ? await this.gitHead() : null;
@@ -372,7 +380,7 @@ export class AiderClient {
       "--model",
       this.model,
       "--message",
-      prompt,
+      appendJSONInstruction(prompt, execShellSuggestions?.allow || []),
       ...(yesAlways ? ["--yes-always"] : []),
       ...(subtreeOnly ? ["--subtree-only"] : []),
       ...(autoCommits && !dryRun ? ["--auto-commits"] : []),
@@ -384,13 +392,64 @@ export class AiderClient {
     for (const r of read) args.push("--read", r);
 
     const { code, stdout, stderr } = await this.run(args, onProgress);
-    if (code !== 0)
+    if (code !== 0) {
       throw new Error(
         (stderr || stdout || `aider exited with code ${code}`).trim(),
       );
+    }
+
+    // --- NEW: execute suggested shell command if requested ---
+    if (!dryRun && execShellSuggestions?.allow?.length) {
+      // first try structured JSON extraction
+      const jsonCmds = extractShellCommands(stdout) || []; // adjust this to return string[] lines or argv[][]
+      const cmds = Array.isArray(jsonCmds[0])
+        ? jsonCmds
+        : [jsonCmds].filter(Boolean);
+
+      for (const raw of cmds) {
+        const argv = Array.isArray(raw) ? raw : tokenizeCmd(raw);
+        if (!argv) continue;
+
+        const { ok } = validateCommand(argv, execShellSuggestions.allow);
+        if (!ok) continue;
+
+        // simple repo jail
+        for (const arg of argv.slice(1)) {
+          const abs = path.resolve(this.cwd, arg);
+          if (!abs.startsWith(this.cwd)) {
+            throw new Error(`Refusing to operate outside repo: ${arg}`);
+          }
+        }
+
+        if (!execShellSuggestions.dryRun) {
+          await new Promise<void>((resolve, reject) => {
+            const proc = spawn(argv[0], argv.slice(1), {
+              cwd: this.cwd,
+              env: this.env,
+              stdio: ["ignore", "inherit", "inherit"],
+            });
+            proc.on("error", reject);
+            proc.on("close", (c) =>
+              c === 0 ? resolve() : reject(new Error(`${argv[0]} exited ${c}`)),
+            );
+          });
+        }
+      }
+
+      // if we actually ran any commands, reflect them in git
+      if (cmds.length && autoCommits && !execShellSuggestions.dryRun) {
+        await this.git(["add", "-A"]);
+        const headNow = await this.gitHead();
+        if (beforeHead && headNow && headNow !== beforeHead) {
+          // aider committed something already → amend into same commit
+          await this.git(["commit", "--amend", "--no-edit"]);
+        } else {
+          await this.git(["commit", "-m", "apply suggested shell command"]);
+        }
+      }
+    }
 
     if (dryRun) {
-      // In dry-run there are no writes; nothing committed.
       return {
         output: stdout,
         changes: { created: [], modified: [], deleted: [], renamed: [] },
@@ -399,7 +458,6 @@ export class AiderClient {
 
     if (autoCommits) {
       const afterHead = await this.gitHead();
-      // If there’s a new commit, diff the range; if not, fall back to working tree.
       if (beforeHead && afterHead && beforeHead !== afterHead) {
         const changes = await this.diffRange(beforeHead, afterHead);
         return { output: stdout, commit: afterHead, changes };
@@ -408,7 +466,6 @@ export class AiderClient {
         return { output: stdout, commit: afterHead ?? undefined, changes };
       }
     } else {
-      // No commits: report working tree changes.
       const changes = await this.diffWorkingTree();
       return { output: stdout, changes };
     }
